@@ -155,10 +155,50 @@ impl SimpleRequestTransport {
 }
 
 impl SimpleRequestTransport {
+  /// Send one request, answering the JSON-RPC 2.0 batch probe the way an
+  /// object-only server would.
+  ///
+  /// `MoneroDaemon::new` asks `/json_rpc` with a two-call batch and treats any
+  /// reply it cannot parse as a fatal interface error. `monerod` answers with
+  /// an array; a node that only accepts single objects (Cuprate replies to an
+  /// array with a plain-text HTTP 400) therefore cannot be connected to at
+  /// all, even though every other route it serves is fine. Replying with the
+  /// exact "parse error" object makes `new` record that batches are
+  /// unsupported and carry on — which is what that field exists for.
+  ///
+  /// Only a batch request that came back non-JSON is rewritten, so a server
+  /// which does answer batches is never affected.
   async fn inner_post(
     &self,
     route: &str,
     body: Vec<u8>,
+    response_size_limit: Option<usize>,
+  ) -> Result<Vec<u8>, InterfaceError> {
+    const BATCH_UNSUPPORTED: &str =
+      r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32700,"message":"Parse error"}}"#;
+
+    let is_batch =
+      route == "json_rpc" && body.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'[');
+
+    let res = self.inner_post_raw(route, &body, response_size_limit).await?;
+
+    if is_batch {
+      let json = res
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| b == b'{' || b == b'[');
+      if !json {
+        return Ok(BATCH_UNSUPPORTED.as_bytes().to_vec());
+      }
+    }
+    Ok(res)
+  }
+
+  async fn inner_post_raw(
+    &self,
+    route: &str,
+    body: &[u8],
     response_size_limit: Option<usize>,
   ) -> Result<Vec<u8>, InterfaceError> {
     /*
@@ -175,7 +215,7 @@ impl SimpleRequestTransport {
         request = request.header("Content-Type", "application/json");
       }
       request
-        .body(body.clone().into())
+        .body(body.to_vec().into())
         .map_err(|e| InterfaceError::InterfaceError(format!("couldn't make request: {e:?}")))
     };
 
